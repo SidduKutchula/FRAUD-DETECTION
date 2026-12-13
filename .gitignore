@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+creditcard.csv
+model.pkl
+*.pkl
+new_data.csv
+new_predictions.csv
