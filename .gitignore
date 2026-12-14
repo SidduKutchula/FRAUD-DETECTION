@@ -1,7 +1,18 @@
+# Python & Environment
 .venv/
 __pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.env
+
+# Large raw dataset (exceeds GitHub 100 MB limit - download from Kaggle)
 creditcard.csv
-model.pkl
-*.pkl
-new_data.csv
+data/creditcard.csv
+
+# Generated batch outputs
 new_predictions.csv
+data/new_predictions.csv
+
+# Keep trained model artifacts (models/model.pkl, models/scaler.pkl) tracked via Git LFS
+# Setup: git lfs install && git lfs track "*.pkl"
