@@ -16,23 +16,51 @@ This project solves all of these requirements in a clean, modular Python codebas
 
 ---
 
-## 2. System Architecture
+## 2. Complete System Architecture
+
+The system follows a two-stage **Offline ML Training + Online Real-Time Inference** architecture:
 
 ```text
+====================================================================================================
+1. OFFLINE TRAINING & VALIDATION PIPELINE (EDA.py + train.py + test_unseen.py)
+====================================================================================================
+  data/creditcard.csv (284,807 rows, 0.17% Fraud)
+         │
+         ▼  [EDA.py & src/utils.py: fillna(0), drop_duplicates() -> 283,726 rows]
+  Stratified 80/20 Split (train: 226,980 | test: 56,746, random_state=42)
+         │
+         ├─► Fit StandardScaler ONLY on Train (Time, Amount) ──► models/scaler.pkl
+         ├─► Train LogisticRegression, DecisionTree, RandomForest (class_weight="balanced")
+         └─► Select Best by F1-Score (Random Forest = 0.8214) ─► models/model.pkl + feature_columns.json
+                                                               └─► docs/ (EDA + Confusion Matrix + ROC plots)
+
+====================================================================================================
+2. ONLINE REAL-TIME API & STORAGE PIPELINE (app.py + predict_function.py + MongoDB Atlas)
+====================================================================================================
 +---------------+       JSON Payload        +----------------------+       Aligned Features       +------------------------+
 |  User / App   | ------------------------> |    FastAPI Backend   | -------------------------->  |  Random Forest Model   |
 | (Swagger/API) | <------------------------ |       (app.py)       | <--------------------------  |   (models/model.pkl)   |
 +---------------+   Prob + Label + Status   +----------------------+     model.predict_proba()    +------------------------+
-                                                       |
-                                                       | Insert / Query (try-except fallback)
-                                                       v
+                                                       │
+                                                       │ Insert / Query (try-except fallback)
+                                                       ▼
                                               +----------------------+
                                               |    MongoDB Atlas     |
                                               | fraud_db.predictions |
                                               +----------------------+
+
+====================================================================================================
+3. BATCH CSV INFERENCE PIPELINE (new_predict.py)
+====================================================================================================
+  Any Unseen CSV ─► prepare_features() (missing->0, drop extras, scale Time/Amount) ─► data/new_predictions.csv
 ```
 
-**Flow:** `User -> FastAPI (app.py) -> Random Forest (models/model.pkl + models/scaler.pkl) -> MongoDB Atlas (fraud_db.predictions)`
+### Architecture Component Responsibilities
+
+1. **Shared Core (`src/utils.py`):** Centralizes project directories, dataset cleaning, `mtime`-cached artifact loading (`@lru_cache`), schema alignment (`prepare_features()`), and probability classification (`classify_probability()`).
+2. **Training & Evaluation (`EDA.py`, `train.py`):** Prevents target leakage (`Class` dropped) and scaling leakage (`StandardScaler` fit strictly on `X_train`), compares 3 classifiers on identical splits, exports the best model to `models/`, and writes visual evidence to `docs/`.
+3. **Inference Engine (`predict_function.py`, `new_predict.py`):** Scores both single transactions (`predict_transaction()`) and arbitrary unseen CSVs strictly via `model.predict_proba()` (`>= 0.5` Fraud, `0.2–0.5` Suspicious, `< 0.2` Legitimate).
+4. **API & Persistence Layer (`app.py` + MongoDB Atlas):** Validates transaction JSON with Pydantic (`TransactionInput`), persists timestamped logs to `fraud_db.predictions` via a reusable `MongoClient` with TLS (`certifi`), closes cleanly via FastAPI `lifespan`, and degrades gracefully with a warning if MongoDB is unreachable.
 
 ---
 
@@ -124,6 +152,55 @@ The REST API in [app.py](app.py) validates inputs with Pydantic (`TransactionInp
 | `GET` | `/predictions` | Returns the latest `20` predictions sorted by `timestamp` descending |
 | `GET` | `/stats` | Returns `total`, `fraud_count`, `legit_count`, and `suspicious_count` from MongoDB |
 | `GET` | `/docs` | Interactive Swagger UI documentation |
+| `GET` | `/redoc` | Alternative ReDoc API specification |
+
+### Sample API Request & Response
+
+**Request (`POST /predict`):**
+```json
+{
+  "Time": 406.0,
+  "Amount": 0.0,
+  "V1": -2.312227, "V2": 1.951992, "V3": -1.609851, "V4": 3.997906,
+  "V5": -0.522188, "V6": -1.426545, "V7": -2.537387, "V8": 1.391657,
+  "V9": -2.770089, "V10": -2.772272, "V11": 3.202033, "V12": -2.899907,
+  "V13": -0.595222, "V14": -4.289254, "V15": 0.389724, "V16": -1.140747,
+  "V17": -2.830056, "V18": -0.016822, "V19": 0.416956, "V20": 0.126911,
+  "V21": 0.517232, "V22": -0.035049, "V23": -0.465211, "V24": 0.320198,
+  "V25": 0.044519, "V26": 0.177840, "V27": 0.261145, "V28": -0.143276
+}
+```
+
+**Success Response (`200 OK`, saved to MongoDB Atlas):**
+```json
+{
+  "fraud_probability": 0.669999,
+  "result": "Potentially Fraudulent",
+  "saved_to_database": true,
+  "timestamp": "2026-12-14T08:36:30.932465+00:00"
+}
+```
+
+**Response (`GET /stats`):**
+```json
+{
+  "total": 8,
+  "fraud_count": 2,
+  "legit_count": 6,
+  "suspicious_count": 0
+}
+```
+
+**Fallback Response (if MongoDB Atlas is unreachable):**
+```json
+{
+  "fraud_probability": 0.669999,
+  "result": "Potentially Fraudulent",
+  "saved_to_database": false,
+  "timestamp": "2026-12-14T08:06:38.384385+00:00",
+  "warning": "MongoDB unavailable; prediction not saved."
+}
+```
 
 ### MongoDB Atlas Resilience & Browser Inspection
 
@@ -196,7 +273,7 @@ FRAUD-DETECTION/
 3. **Add dataset & MongoDB Atlas credentials:**
    - Download `creditcard.csv` from [Kaggle](https://www.kaggle.com/datasets/mlg-ulb/creditcardfraud) and place it at `data/creditcard.csv`.
    - Copy `.env.example` to `.env` and fill in your MongoDB Atlas `MONGO_URI`.
-4. **Run the pipeline & API:**
+4. **Run the complete working demonstration:**
    ```powershell
    python EDA.py
    python train.py
@@ -205,11 +282,32 @@ FRAUD-DETECTION/
    python test_unseen.py
    python -m uvicorn app:app --reload
    ```
-   Open Swagger UI at `http://127.0.0.1:8000/docs`.
+5. **Test live API endpoints in a second PowerShell window:**
+   - Open Swagger UI in browser: `http://127.0.0.1:8000/docs`
+   - Or send a real fraud row from `data/creditcard.csv`:
+     ```powershell
+     .\.venv\Scripts\python.exe -c "import pandas as pd, requests; df=pd.read_csv('data/creditcard.csv'); row=df[df['Class']==1].iloc[0].drop('Class').to_dict(); print(requests.post('http://127.0.0.1:8000/predict', json=row).json())"
+     ```
+   - View statistics & recent history: `http://127.0.0.1:8000/stats` and `http://127.0.0.1:8000/predictions`
 
 ---
 
-## 9. Conclusion & Future Work
+## 9. Submission Checklist Mapping
+
+| Requirement | Delivered Artifact / Location |
+| :--- | :--- |
+| **Complete Python source code** | [src/utils.py](src/utils.py), [EDA.py](EDA.py), [train.py](train.py), [predict_function.py](predict_function.py), [app.py](app.py), [new_predict.py](new_predict.py), [test_unseen.py](test_unseen.py), [analysis.ipynb](analysis.ipynb) |
+| **Dataset & dataset source** | [Kaggle Credit Card Fraud Detection](https://www.kaggle.com/datasets/mlg-ulb/creditcardfraud) (`data/creditcard.csv`), plus [data/new_data.csv](data/new_data.csv) and [data/samples.json](data/samples.json) |
+| **Trained ML model** | `models/model.pkl`, `models/scaler.pkl`, [models/feature_columns.json](models/feature_columns.json) (tracked via Git LFS) |
+| **GitHub repository** | [SidduKutchula/FRAUD-DETECTION](https://github.com/SidduKutchula/FRAUD-DETECTION) |
+| **API documentation** | FastAPI Swagger UI (`/docs`), ReDoc (`/redoc`), OpenAPI JSON (`/openapi.json`), and Section 6 above |
+| **Project report** | Full report in [README.md](README.md) and 6-page report in [docs/REPORT.md](docs/REPORT.md) |
+| **Working demonstration** | Terminal & API verification screenshots in `docs/` (`output.png`, `result1(a).png`, `result1(b).png`, `predictions.png`) + Section 8 demo steps |
+| **Complete architecture explanation** | Section 2 (Offline Training, Online FastAPI + MongoDB Atlas Serving, and Batch CSV Pipelines) |
+
+---
+
+## 10. Conclusion & Future Work
 
 - **Conclusion:** This project delivers a leak-free, imbalanced-aware Credit Card Fraud Detection system using Random Forest (`F1 = 0.8214`), modular Python utilities, robust batch CSV scoring, and a fault-tolerant FastAPI + MongoDB Atlas backend.
 - **Future Improvements:**
