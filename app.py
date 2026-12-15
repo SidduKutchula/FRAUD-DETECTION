@@ -1,7 +1,6 @@
 """FastAPI application for real-time Credit Card Fraud Detection with MongoDB logging."""
 
 from __future__ import annotations
-
 import logging
 import os
 from contextlib import asynccontextmanager
